@@ -1,6 +1,6 @@
 # 广告报表技能
 
-这四个 Codex 技能从广告后台下载投放成效数据。Bing、Meta 和 LinkedIn 默认按平台的报表日期口径，导出截至昨天的最近三个完整日，按天拆分。Google Ads 需要指定客户 ID、日期范围和所需报表，支持仅交付 CSV 或生成 Excel 汇总。
+这四个 Codex 技能从广告后台下载投放成效数据。Bing、Meta 和 LinkedIn 默认按平台的报表日期口径，导出截至昨天的最近三个完整日，按天拆分。Google Ads 需要指定客户 ID、日期范围和所需报表，支持按月汇总、按天拆分，以及仅交付 CSV 或生成 Excel 汇总。
 
 ## 功能
 
@@ -23,13 +23,15 @@
 3. 在浏览器登录对应的广告后台，确保有查询和下载报表的权限。写入 Excel 的脚本依赖 Python 和 `openpyxl`，可使用已包含该依赖的 Codex 工作区 Python。
 4. 在 Codex 中说明要使用的技能和目标广告账户。可提供账户 ID 或后台直达链接。Bing、Meta 和 LinkedIn 省略日期时使用各自的默认范围，省略输出目录时将 Excel 保存到当前工作区。
 
-Google Ads 使用 Codex 桌面端连接已授权的 Chrome 标签页，支持繁体中文和英文页面。下载后使用 Python 3.11+ 校验和归档，生成 Excel 时才需要 `openpyxl`。启用本地自动恢复时，需提供 Chrome 的实际下载目录。请求中请写明要导出的日期和报表类型。
+Google Ads 使用 Codex 桌面端连接已授权的 Chrome 标签页，支持繁体中文和英文页面。下载后使用 Python 3.11+ 校验和归档，生成 Excel 时才需要 `openpyxl`。启用本地自动恢复时，需提供 Chrome 的实际下载目录。请求中请写明要导出的日期、报表类型和日期粒度。按天优先导出带日期列的报表，列表视图按最多 16 天分段。仅当对应报表无法应用日期维度时才逐日下载。
 
 ### 示例请求
 
 - **Bing Ads**　用 `bing-ads-report` 导出账户 `<账户 ID>` 最近三个完整日的投放日报。
 - **Meta Ads**　用 `facebook-ads-report` 导出账户 `<广告账户 ID>` 最近三个完整日的日报，包含发布平台拆分。
-- **Google Ads**　用 `google-ads-report` 在我已登录的 Chrome 中核对客户 `<客户 ID>`，按广告账户时区导出 2026-11-01 至 2026-11-30 的 `campaign` 和 `keyword`，仅交付 CSV，记录耗时。
+- **Google Ads 月汇总**　用 `google-ads-report` 导出客户 `<客户 ID>` 的 2026 年 11 月 `campaign`，按月汇总。
+- **Google Ads 按天拆分**　用 `google-ads-report` 导出客户 `<客户 ID>` 的 2026 年 11 月 `campaign` 和 `keyword`，按天拆分并保留日期列。
+- **Google Ads 单日下载**　用 `google-ads-report` 按账户时区只下载昨天的 `campaign` 和 `keyword`，仅交付 CSV，记录耗时。
 - **LinkedIn Ads**　用 `linkedin-ad-report` 导出账户 `<账户 ID>` 在 2026-11-01 至 2026-11-30 的月度报表，包含广告明细和 Campaign 汇总。
 
 遇到登录或验证时，在对应后台的浏览器标签页完成。网页导出受阻时，可提供在平台导出的原始报表文件，让 Codex 继续整理。导出字段、拆分和汇总规则见对应技能的 `SKILL.md` 及随附的参考文档。

@@ -7,7 +7,7 @@ import json
 import re
 import sys
 from collections import Counter
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from shutil import copyfileobj
@@ -55,6 +55,32 @@ ENGLISH_METRICS = {
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
+DAY_FIELDS = {"day", "date", "日期", "天", "日"}
+
+
+def report_key(entry):
+    return entry["id"], entry.get("start"), entry.get("end"), entry.get("daySegment", False)
+
+
+def dates_between(start, end):
+    return (start + timedelta(days=i) for i in range((end - start).days + 1))
+
+
+def part_dates(entry, start, end, daily):
+    if not daily:
+        if "start" in entry or "end" in entry:
+            raise ValueError("区间汇总清单不能包含按天切片")
+        return start, end
+    raw_start, raw_end = entry["start"], entry["end"]
+    first, last = date.fromisoformat(raw_start), date.fromisoformat(raw_end)
+    segmented = entry.get("daySegment")
+    if (first.isoformat() != raw_start or last.isoformat() != raw_end or
+            not start <= first <= last <= end or not isinstance(segmented, bool) or
+            segmented != (first != last)):
+        raise ValueError("按天切片范围或日期列要求无效")
+    return first, last
+
+
 def parse_manifest(path):
     manifest = json.load(sys.stdin) if path == Path("-") else json.loads(path.read_text(encoding="utf-8-sig"))
     customer = manifest["customerId"]
@@ -65,16 +91,46 @@ def parse_manifest(path):
     if start.isoformat() != raw_start or end.isoformat() != raw_end or start > end:
         raise ValueError("请求日期错误")
     entries = manifest["reports"]
+    granularity = manifest.get("granularity", "range")
+    if granularity not in {"range", "month", "day"}:
+        raise ValueError("未知日期粒度")
+    daily = granularity == "day"
     ids = [item["id"] for item in entries]
-    if not ids or len(ids) != len(set(ids)) or any(item not in REPORTS for item in ids):
-        raise ValueError("请求的报表标识为空、未知或重复")
+    keys = [report_key(item) for item in entries] if daily else ids
+    if not ids or len(keys) != len(set(keys)) or any(item not in REPORTS for item in ids):
+        raise ValueError("请求的报表标识或切片为空、未知或重复")
+    for entry in entries:
+        part_dates(entry, start, end, daily)
+    targets = manifest.get("reportIds")
+    if targets is not None and (not isinstance(targets, list) or not set(ids) <= set(targets) or
+            len(targets) != len(set(targets)) or not set(targets) <= REPORTS.keys()):
+        raise ValueError("报表清单包含未知或重复的标识")
     return manifest, start, end
 
 
 def parse_range(label):
-    zh = re.fullmatch(r"(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\s*[-–—至]\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日", label)
+    zh = re.fullmatch(
+        r"(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日"
+        r"(?:\s*[-–—至到]\s*(?:(\d{4})年\s*)?(?:(\d{1,2})月\s*)?(\d{1,2})日)?", label,
+    )
     if zh:
-        return date(*map(int, zh.groups()[:3])), date(*map(int, zh.groups()[3:]))
+        year, month, day, last_year, last_month, last_day = zh.groups()
+        return (
+            date(int(year), int(month), int(day)),
+            date(int(last_year or year), int(last_month or month), int(last_day or day)),
+        )
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", label):
+        day = date.fromisoformat(label)
+        return day, day
+    single = re.fullmatch(
+        r"(?:[A-Za-z]+,\s*)?(?:([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})|"
+        r"(\d{1,2})\s+([A-Za-z]+)\.?\s+(\d{4}))", label,
+    )
+    if single:
+        month, day, year, day_first, month_second, year_second = single.groups()
+        result = date(int(year or year_second), MONTHS.index((month or month_second)[:3].title()) + 1,
+                      int(day or day_first))
+        return result, result
     en = re.fullmatch(
         r"([A-Za-z]+)\.? (\d{1,2})(?:,? (\d{4}))?\s*[-–—]\s*"
         r"(?:([A-Za-z]+)\.? )?(\d{1,2})(?:,? (\d{4}))?", label,
@@ -175,11 +231,16 @@ def archive(source, target):
 
 
 def scope(manifest):
-    return {key: manifest.get(key, "") for key in ("customerId", "start", "end", "accountTimezone", "currency")}
+    result = {key: manifest.get(key, "") for key in ("customerId", "start", "end", "accountTimezone", "currency")}
+    result.update((key, manifest[key]) for key in ("granularity", "reportIds") if key in manifest)
+    return result
 
 
 def same_request(first, second):
-    return all(first[key] == second[key] for key in ("customerId", "start", "end"))
+    return (all(first[key] == second[key] for key in ("customerId", "start", "end")) and
+            (first.get("granularity") == "day") == (second.get("granularity") == "day") and
+            (not first.get("reportIds") or not second.get("reportIds") or
+             set(first["reportIds"]) == set(second["reportIds"])))
 
 
 def atomic_json(path, value):
@@ -196,13 +257,16 @@ def atomic_json(path, value):
 
 def merge_checkpoint(path, manifest, start, end):
     entries = {}
+    daily = manifest.get("granularity") == "day"
+    output_scope = scope(manifest)
     if path.exists():
         previous, _, _ = parse_manifest(path)
         if not same_request(previous, manifest):
             raise ValueError("续跑清单属于另一账户或日期")
-        entries.update((entry["id"], entry) for entry in previous["reports"])
-    entries.update((entry["id"], entry) for entry in manifest["reports"])
-    for report_id, entry in entries.items():
+        output_scope = {**scope(previous), **output_scope}
+        entries.update((report_key(entry), entry) for entry in previous["reports"])
+    entries.update((report_key(entry), entry) for entry in manifest["reports"])
+    for key, entry in entries.items():
         if entry["status"] != "downloaded":
             continue
         try:
@@ -215,21 +279,24 @@ def merge_checkpoint(path, manifest, start, end):
             with source.open("rb") as file:
                 digest = hashlib.file_digest(file, "sha256").hexdigest()
             if digest != entry.get("sha256"):
-                read_report(source, report_id, start, end)
-            entries[report_id] = {**entry, "sha256": digest}
+                validate_part(source, entry, start, end, daily)
+            entries[key] = {**entry, "sha256": digest}
         except (OSError, ValueError, KeyError, csv.Error) as error:
-            entries[report_id] = {
+            entries[key] = {
                 **entry, "status": "unavailable", "step": "续跑核验", "reason": str(error),
             }
-    result = {**scope(manifest), "reports": [entries[key] for key in REPORTS if key in entries]}
+    order = {name: index for index, name in enumerate(REPORTS)}
+    result = {**output_scope, "reports": sorted(entries.values(), key=lambda item: (order[item["id"]], *report_key(item)[1:]))}
     atomic_json(path, result)
     return result
 
 
 def recover_download(manifest, report_id, directory, start, end, *, wait_for_idle=False):
-    entry = next(item for item in manifest["reports"] if item["id"] == report_id)
-    if entry["status"] != "download_pending":
-        raise ValueError("只有待确认的下载可按时间和文件名找回")
+    candidates = [item for item in manifest["reports"] if item["id"] == report_id and item["status"] == "download_pending"]
+    if len(candidates) != 1:
+        raise ValueError("指定报表必须有且只有一份待确认切片")
+    entry = candidates[0]
+    daily = manifest.get("granularity") == "day"
     since = datetime.fromisoformat(entry["requestedAt"])
     if since.utcoffset() is None:
         raise ValueError("下载请求时间缺少时区")
@@ -244,16 +311,19 @@ def recover_download(manifest, report_id, directory, start, end, *, wait_for_idl
             modified = datetime.fromtimestamp(info.st_mtime, timezone.utc)
             if modified < since:
                 continue
-            read_report(candidate, report_id, start, end)
+            validate_part(candidate, entry, start, end, daily)
             current = candidate.stat()
             if (current.st_size, current.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
                 continue
         except (OSError, ValueError, csv.Error):
             continue
-        matches.append({
+        match = {
             "id": report_id, "status": "downloaded", "path": str(candidate.resolve()),
             "extractedAt": modified.isoformat(), "language": entry.get("language"),
-        })
+        }
+        if daily:
+            match.update((key, entry[key]) for key in ("start", "end", "daySegment"))
+        matches.append(match)
     # 自动恢复时，等待暂存文件消失，避免另一个候选仍在下载。
     active = any(directory.glob("*.crdownload")) if wait_for_idle or len(matches) != 1 else False
     if len(matches) == 1 and not active:
@@ -262,6 +332,33 @@ def recover_download(manifest, report_id, directory, start, end, *, wait_for_idl
     if active or matches:
         return {**entry, "reason": "Chrome 下载尚未结束，或发现多个符合条件的候选文件"}
     return {**entry, "status": "unavailable", "step": "确认未落地", "reason": "未发现符合条件的 CSV，可重试"}
+
+
+def validate_part(path, entry, start, end, daily):
+    first, last = part_dates(entry, start, end, daily)
+    fields, rows = read_report(path, entry["id"], first, last)
+    if not daily:
+        return fields, rows
+    date_columns = [index for index, name in enumerate(fields) if name.strip().casefold() in DAY_FIELDS]
+    if len(date_columns) > 1 or entry["daySegment"] and not date_columns:
+        raise ValueError("日拆分报表必须有唯一的日期列")
+    date_index = next(iter(date_columns), None)
+    indices = [index for index in range(len(fields)) if index != date_index]
+    normalized = []
+    for row in rows:
+        # 独立的平台总计保留在原件，日明细不能混入跨天或跨维度的汇总行。
+        dimensions = (row[index] for index in indices[:2])
+        if any(value == "Total" or value.startswith(("總計：", "總計:", "Total:")) for value in dimensions):
+            continue
+        if date_index is None:
+            day = first
+        else:
+            span = parse_range(row[date_index].strip())
+            if not span or span[0] != span[1] or not first <= span[0] <= last:
+                raise ValueError("日明细含缺失或超出切片范围的日期")
+            day = span[0]
+        normalized.append([day.isoformat(), *(row[index] for index in indices)])
+    return ["Day", *(fields[index] for index in indices)], normalized
 
 
 def write_report(workbook, name, fields, rows, metadata):
@@ -373,6 +470,76 @@ def build(manifest, start, end, output, csv_only=False):
     print(result_path)
 
 
+def build_daily(manifest, start, end, output, csv_only=False):
+    output.mkdir(parents=True, exist_ok=False)
+    raw, daily = output / "raw", output / "daily"
+    raw.mkdir()
+    daily.mkdir()
+    if not csv_only:
+        from openpyxl import Workbook
+        workbook = Workbook()
+        qa = workbook.active
+        qa.title = "Data QA"
+        append_values(qa, ["报表", "状态", "缺少的日期", "Excel"])
+
+    expected = set(dates_between(start, end))
+    receipts = []
+    targets = manifest.get("reportIds") or dict.fromkeys(entry["id"] for entry in manifest["reports"])
+    for report_id in targets:
+        parts = sorted((entry for entry in manifest["reports"] if entry["id"] == report_id), key=report_key)
+        covered, rows, columns, checks = set(), [], {}, []
+        for entry in parts:
+            first, last = part_dates(entry, start, end, True)
+            check = {key: entry[key] for key in ("start", "end", "daySegment", "status")}
+            if entry.get("reason"):
+                check["reason"] = entry["reason"]
+            if entry["status"] == "downloaded":
+                try:
+                    days = set(dates_between(first,last))
+                    if days & covered:
+                        raise ValueError("已核验切片的日期有重叠")
+                    source = Path(entry["path"])
+                    if datetime.fromisoformat(entry["extractedAt"]).utcoffset() is None:
+                        raise ValueError("提取时间缺少时区")
+                    fields, detail = validate_part(source,entry,start,end,True)
+                    target = raw / f"{report_id}_{first}_{last}.csv"
+                    digest = archive(source,target)
+                    columns.update(dict.fromkeys(fields))
+                    rows.extend(dict(zip(fields,row)) for row in detail)
+                    covered.update(days)
+                    check.update(status="verified",sha256=digest,raw=target.relative_to(output).as_posix())
+                except (OSError, ValueError, KeyError, csv.Error) as error:
+                    check.update(status="unavailable",reason=str(error))
+            checks.append(check)
+        missing = sorted(day.isoformat() for day in expected - covered)
+        status = "verified" if not missing else "partial" if covered else "unavailable"
+        result = dict(id=report_id,status=status,missingDays=missing,rowCount=len(rows),parts=checks)
+        excel = "未生成"
+        if covered:
+            target = daily / f"{report_id}.csv"
+            with target.open("x",encoding="utf-8-sig",newline="") as file:
+                writer = csv.DictWriter(file,fieldnames=list(columns),lineterminator="\n")
+                writer.writeheader()
+                writer.writerows(rows)
+            result["daily"] = target.relative_to(output).as_posix()
+            if not csv_only and len(rows) <= 1048573:
+                write_report(workbook,REPORTS[report_id][0],list(columns),
+                             ([row.get(column,"") for column in columns] for row in rows),
+                             [["Customer ID",manifest["customerId"]],["日期",f"{start} 至 {end}"]])
+                excel = "已生成"
+            elif not csv_only:
+                excel = "超出单个 Excel 工作表行数，使用 CSV"
+        if not csv_only:
+            append_values(qa,[report_id,status,", ".join(missing),excel])
+        receipts.append(result)
+    result_path = output / "download-status.json"
+    atomic_json(result_path,{**scope(manifest),"reports":receipts})
+    if not csv_only:
+        style_sheet(qa,1,["报表","状态","缺少的日期","Excel"])
+        workbook.save(output / "google-ads-performance.xlsx")
+    print(result_path)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest",type=Path)
@@ -410,6 +577,7 @@ if __name__ == "__main__":
                 "pending": [entry["id"] for entry in manifest["reports"] if entry["status"] == "download_pending"],
             }, ensure_ascii=False))
     if args.output:
-        build(manifest, start, end, args.output, csv_only=args.csv_only)
+        builder = build_daily if manifest.get("granularity") == "day" else build
+        builder(manifest, start, end, args.output, csv_only=args.csv_only)
     elif not args.checkpoint:
         parser.error("请指定输出目录或 --checkpoint")

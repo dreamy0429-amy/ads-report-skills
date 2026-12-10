@@ -87,6 +87,25 @@ let googleAdsExport = (() => {
     return ids.length === 1 ? ids[0] : null;
   }
 
+  function shiftDate(value, days) {
+    const date = new Date(value + 'T00:00:00Z');
+    date.setUTCDate(date.getUTCDate() + days);
+    return date.toISOString().slice(0,10);
+  }
+
+  function dateWindows(start, end, days) {
+    const windows = [];
+    for (let first = start; first <= end; first = shiftDate(first,days)) {
+      const last = shiftDate(first,days - 1);
+      windows.push([first,last < end ? last : end]);
+    }
+    return windows;
+  }
+
+  function reportKey({id,start,end,daySegment}) {
+    return start ? [id,start,end,daySegment ? 'day' : 'range'].join('/') : id;
+  }
+
   function previousMonth(timeZone) {
     const parts = new Intl.DateTimeFormat('en-CA',{timeZone,year:'numeric',month:'numeric'})
       .formatToParts(new Date());
@@ -102,6 +121,9 @@ let googleAdsExport = (() => {
     const start = localDate(request.start);
     const end = localDate(request.end);
     if (start > end) throw new Error('开始日期晚于结束日期');
+    const granularity = request.granularity ?? 'range';
+    if (!['range','month','day'].includes(granularity)) throw new Error('日期粒度须为 range、month 或 day');
+    const daily = granularity === 'day';
     const recoverDownload = request.recoverDownload;
     if (recoverDownload !== undefined && typeof recoverDownload !== 'function') {
       throw new Error('恢复下载需要传入文件校验函数');
@@ -111,10 +133,16 @@ let googleAdsExport = (() => {
     const picker = role('button',/^(?:\d{4}年.*(?:選取日期範圍|不適用)|(?:[A-Za-z]+\.? \d{1,2}|\d{1,2} ).*(?:Select a date range|Not applicable))/);
     const completed = new Map();
     const pending = new Map();
-    const useLastMonth = request.accountTimezone &&
-      previousMonth(request.accountTimezone).join('/') === start + '/' + end;
+    const timeZone = request.accountTimezone;
+    const lastMonth = timeZone ? previousMonth(timeZone).join('/') : null;
+    const localToday = timeZone ? new Intl.DateTimeFormat('sv-SE',{
+      timeZone,year:'numeric',month:'2-digit',day:'2-digit',
+    }).format(new Date()) : null;
+    const yesterday = localToday ? shiftDate(localToday,-1) : null;
     let tabAccountContext;
     let language;
+    let locale;
+    let openedEditor = false;
     let running = false;
 
     async function verifyUrl() {
@@ -141,7 +169,8 @@ let googleAdsExport = (() => {
       const found = ids.length === 1 ? ids[0] : accountFrom(await p.domSnapshot());
       if (found !== customerId) throw new Error('账户核对失败。预期 ' + customerId + '，页面显示 ' + (found || '未确认'));
       if (!tabAccountContext) tabAccountContext = url;
-      if (/^en(?:-|$)/i.test(header.lang)) language = 'en';
+      locale = header.lang;
+      if (/^en(?:-|$)/i.test(locale)) language = 'en';
       else if (/^zh-(?:TW|HK|Hant)(?:-|$)/i.test(header.lang)) language = 'zh-Hant';
       else throw new Error('无法识别支持的界面语言：' + header.lang);
       return url;
@@ -160,31 +189,156 @@ let googleAdsExport = (() => {
       await role('banner').waitFor({state:'visible',timeout:12000});
     }
 
-    async function isRequestedRange() {
-      const label = await picker.getAttribute('aria-label', clickOptions);
-      return displayedDates(label || '').join('/') === start + '/' + end;
+    async function ensureDate(first, last) {
+      const expected = first + '/' + last;
+      const label = await picker.getAttribute('aria-label',clickOptions);
+      if (displayedDates(label || '').join('/') === expected) return;
+
+      const en = language === 'en';
+      const presetName = expected === lastMonth ? (en ? 'Last month' : '上個月')
+        : first === yesterday && last === yesterday ? (en ? 'Yesterday' : '昨天') : null;
+      const openPicker = async () => {
+        if ((await picker.getAttribute('aria-expanded',clickOptions)) !== 'true') await picker.press('Enter',clickOptions);
+      };
+      const changed = picker.and(role('button',new RegExp('^(?!' +
+        (label || '').replace(/[.*+?^$()|[\]{}\\]/g,'\\$&') + '$)')));
+      const applied = async () => {
+        await changed.waitFor({state:'visible', ...clickOptions}).catch(() => {});
+        return displayedDates(await picker.getAttribute('aria-label',clickOptions) || '').join('/') === expected;
+      };
+
+      await openPicker();
+      if (presetName) {
+        const editor = role('option',presetName);
+        const list = role('menuitemradio',presetName);
+        await editor.or(list).waitFor({state:'visible', ...clickOptions});
+        if (await editor.isVisible()) {
+          // 编辑器的日期面板可能与通知栏重叠，直接用键盘激活预设。
+          await editor.press('Enter',clickOptions);
+        } else {
+          const label = list.getByText(presetName,{exact:true});
+          await waitForStableLabel(label);
+          await label.click(clickOptions);
+        }
+        if (await applied()) return;
+        await openPicker();
+      }
+
+      const begin = role('textbox',en ? /^Start date/i : /^開始日期/);
+      const finish = role('textbox',en ? /^End date/i : /^結束日期/);
+      const apply = role('button',en ? 'Apply' : '套用');
+      const enter = async (field, value) => {
+        const [year,month,day] = value.split('-');
+        const dayFirst = /^en-(?:gb|au|nz|ie)/i.test(locale);
+        const text = (!en ? [year,month,day] : dayFirst ? [day,month,year] : [month,day,year]).join('/');
+        // 按键录入会触发日期控件自身的解析，直接填充值可能在失去焦点时被还原。
+        await field.press('ControlOrMeta+a',clickOptions);
+        await field.pressSequentially(text,clickOptions);
+        await field.press('Tab',clickOptions);
+      };
+      await begin.waitFor({state:'visible', ...clickOptions});
+      const [, previousEnd] = displayedDates(label || '');
+      if (previousEnd && first > previousEnd) await enter(finish,last);
+      await enter(begin,first);
+      await enter(finish,last);
+      await apply.click(clickOptions);
+      if (!(await applied())) throw new Error('页面未显示指定日期，请在当前报表应用 ' + first + ' 至 ' + last + ' 后继续');
     }
 
-    async function ensureDate() {
-      if (await isRequestedRange()) return;
-      const en = language === 'en';
-      if (useLastMonth) {
-        if ((await picker.getAttribute('aria-expanded', clickOptions)) !== 'true') await picker.click(clickOptions);
-        const editorPreset = role('option', en ? 'Last month' : '上個月');
-        const nativePreset = role('menuitemradio', en ? 'Last month' : '上個月');
-        const preset = editorPreset.or(nativePreset);
-        await preset.waitFor({state:'visible', ...clickOptions});
-        // 展开日期菜单后重新读取页面，避免预设控件仍在移动时点击。
-        await p.domSnapshot();
-        const oldLabel = await picker.getAttribute('aria-label', clickOptions);
-        await preset.click(clickOptions);
-        const escapedLabel = oldLabel.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&');
-        const changed = picker.and(role('button', new RegExp('^(?!' + escapedLabel + '$)')));
-        await changed.waitFor({state:'visible', ...clickOptions}).catch(() => {});
-        if (await isRequestedRange()) return;
+    async function waitForStableLabel(label) {
+      await label.waitFor({state:'visible', ...clickOptions});
+      const deadline = Date.now() + clickOptions.timeout;
+      let previous;
+      while (Date.now() < deadline) {
+        const rect = await label.evaluate(element => {
+          const box = element.getBoundingClientRect();
+          const point = document.elementFromPoint(box.left + box.width / 2,box.top + box.height / 2);
+          return box.width >= 5 && box.height >= 8 && element.contains(point)
+            ? [box.left,box.top,box.width,box.height].map(Math.round).join('/') : null;
+        });
+        if (rect && rect === previous) return;
+        previous = rect;
       }
-      // 自订日期依赖 Google Ads 的界面控件。日期不符时留在当前页，等待用户应用后重新核对。
-      throw new Error('页面未显示指定日期，请在当前报表应用 ' + start + ' 至 ' + end + ' 后继续');
+      throw new Error('菜单文字仍在移动或被遮挡');
+    }
+
+    async function ensureDaySegment(id, useDay) {
+      const en = language === 'en';
+      const day = en ? 'Day' : '天';
+      if (Object.hasOwn(templates,id)) {
+        const header = role('columnheader',day).or(role('columnheader',en ? 'Date' : '日期'));
+        const active = await header.isVisible();
+        if (active && useDay) return true;
+        const selected = role('list').getByRole('button',{name:day,exact:true});
+        if (active || await selected.isVisible()) {
+          // 发现已有日期列或日期被放在列轴，重新打开本次任务的临时模板。
+          await openReport(id);
+          await downloadControls(id).ready.waitFor({state:'visible', ...clickOptions});
+          await verifyAccount();
+          await selected.waitFor({state:'hidden', ...clickOptions});
+        }
+        if (!useDay) return true;
+        const field = p.locator('chip-deck').getByRole('button',{name:day,exact:true});
+        const search = role('textbox',en ? /^Search metrics and dimensions/i : /^搜尋指標和維度/);
+        if (!(await field.isVisible()) && await search.isVisible()) await search.fill(day,clickOptions);
+        try {
+          await field.waitFor({state:'visible',timeout:2500});
+        } catch {
+          return false;
+        }
+        if (!(await field.isEnabled())) return false;
+        await field.click(clickOptions);
+        const rowName = en ? /^(?:Row|Rows)$/ : '列';
+        const row = role('option',rowName);
+        await row.waitFor({state:'visible', ...clickOptions});
+        if (!(await row.isEnabled())) {
+          await field.press('Escape',clickOptions).catch(() => {});
+          return false;
+        }
+        // 菜单展开时鼠标坐标会移动，先用键盘选中并核对行轴选项。
+        const menu = role('listbox').filter({has:row});
+        const rowId = await row.getAttribute('id',clickOptions);
+        let selectedId = await menu.getAttribute('aria-activedescendant',clickOptions);
+        if (selectedId !== rowId) {
+          await menu.press(selectedId ? 'ArrowUp' : 'ArrowDown',clickOptions);
+          selectedId = await menu.getAttribute('aria-activedescendant',clickOptions);
+        }
+        if (!rowId || selectedId !== rowId) throw new Error('未能选中日期维度的行轴选项');
+        await menu.press('Enter',clickOptions);
+        await header.waitFor({state:'visible', ...clickOptions});
+        return true;
+      }
+
+      const segment = downloadControls(id).ready.getByRole('button',{name:en ? /^Segment\b/i : /^區隔/});
+      const activeDay = /按天區隔|segment(?:ed|ation)? by day/i;
+      if (!(await segment.isVisible())) return !useDay;
+      if (activeDay.test(await segment.getAttribute('aria-label',clickOptions) || '') === useDay) return true;
+      // 列表菜单项本身不可聚焦，直接点击内部的可见文字。
+      const item = label => role('menuitemradio',label).getByText(label,{exact:true});
+      await segment.press('Enter',clickOptions);
+      if (useDay) {
+        const time = item(en ? 'Time' : '時間');
+        if (!(await time.isVisible())) {
+          await p.domSnapshot();
+          if (!(await time.isVisible())) return false;
+        }
+        await waitForStableLabel(time);
+        await time.click(clickOptions);
+      }
+      const option = item(useDay ? day : en ? 'None' : '無');
+      try {
+        await option.waitFor({state:'visible',timeout:2500});
+      } catch (error) {
+        if (useDay) return false;
+        throw error;
+      }
+      const optionRole = role('menuitemradio',useDay ? day : en ? 'None' : '無');
+      if (useDay && !(await optionRole.isEnabled())) return false;
+      await waitForStableLabel(option);
+      await option.click(clickOptions);
+      const state = p.getByRole('button',{name:useDay ? activeDay : en ? /segmentation off|segment.*off/i : /區隔已關閉/});
+      await state.waitFor({state:'visible', ...clickOptions});
+      return true;
     }
 
     function downloadControls(id) {
@@ -206,12 +360,24 @@ let googleAdsExport = (() => {
         const url = new URL(await tab.url());
         const close = role('banner').getByRole('button',{name:en ? 'Close' : '關閉',exact:true});
         if (url.pathname === '/aw/reporteditor/view' && await close.isVisible()) {
+          if (!openedEditor) {
+            const unsaved = role('button',en ? /Unsaved/i : /未儲存/);
+            if (await unsaved.isVisible()) throw new Error('当前标签页有未保存的报表，请另开一个报表编辑器标签页');
+          }
           await close.click(clickOptions);
+          const discard = role('dialog',en ? /leave this (?:page|site)/i : /確定要離開此頁/);
+          const editorHome = role('heading',en ? /^Report editor$/i : '報表編輯器');
+          await editorHome.or(discard).waitFor({state:'visible', ...clickOptions});
+          if (await discard.isVisible()) {
+            if (!openedEditor) throw new Error('当前标签页有未保存的报表，请另开一个报表编辑器标签页');
+            await discard.getByRole('button',{name:en ? 'Leave' : '離開',exact:true}).click(clickOptions);
+          }
         } else {
           await goKnownRoute('/aw/reporteditor');
         }
         const prefix = id === 'creative' ? 'Ads and assets' : 'Performance summary';
         await role('button',en ? new RegExp('^' + prefix + ' ' + english[id] + ' ') : templates[id]).click(clickOptions);
+        openedEditor = true;
         return;
       }
       const config = native[id];
@@ -245,7 +411,10 @@ let googleAdsExport = (() => {
       });
       if (!recoverDownload) return fromBrowser;
       const fromDisk = Promise.resolve().then(async () => {
-        const entry = await recoverDownload({customerId,start,end,reports:[attempt]},controller.signal);
+        const entry = await recoverDownload({
+          customerId,start:attempt.start ?? start,end:attempt.end ?? end,
+          granularity:daily ? 'day' : 'range',reports:[attempt],
+        },controller.signal);
         if (entry?.status !== 'downloaded' || entry.id !== attempt.id || !entry.path || !entry.extractedAt) {
           throw new Error(entry?.reason || '未找到唯一且通过校验的本地 CSV');
         }
@@ -261,12 +430,16 @@ let googleAdsExport = (() => {
       }
     }
 
-    async function runOne(id) {
+    async function runPart(part) {
+      const {id} = part;
+      const key = reportKey(part);
+      const first = part.start ?? start;
+      const last = part.end ?? end;
       let step = '核对输入和账户';
       try {
         if (!reports.includes(id)) throw new Error('不支持的报表：' + id);
-        if (completed.has(id)) return completed.get(id);
-        if (pending.has(id)) return pending.get(id);
+        if (completed.has(key)) return completed.get(key);
+        if (pending.has(key)) return pending.get(key);
         if (!tabAccountContext) await verifyAccount();
         else await verifyUrl();
         step = '打开报表';
@@ -283,41 +456,51 @@ let googleAdsExport = (() => {
           const dismiss = intro.getByRole('button',{name:en ? 'Dismiss' : /^(?:關閉|略過)$/,exact:true});
           if (await dismiss.isVisible()) await dismiss.click(clickOptions);
         }
+        // 已有日拆分的列表切到整月前，先清除拆分，避免界面日期跨度限制。
+        step = '设置日期粒度';
+        if (!part.daySegment) await ensureDaySegment(id,false);
         step = '设置和核对日期';
-        await ensureDate();
+        await ensureDate(first,last);
+        step = '设置日期粒度';
+        if (part.daySegment && !(await ensureDaySegment(id,true))) {
+          // 关闭仍展开的分段菜单，避免阻挡逐日回退时的日期选择器。
+          const segment = download.ready.getByRole('button',{name:en ? /^Segment/i : /^區隔/});
+          if (!Object.hasOwn(templates,id) && await segment.isVisible() &&
+              await segment.getAttribute('aria-expanded',clickOptions) === 'true') {
+            await segment.press('Enter',clickOptions);
+          }
+          const result = {...part,status:'unsupported',step,reason:'当前报表无法应用天维度，改为逐日导出'};
+          completed.set(key,result);
+          return result;
+        }
+        if (part.daySegment) {
+          step = '设置和核对日期';
+          await ensureDate(first,last);
+        }
         step = '打开 CSV 下载菜单';
         const dialog = role('dialog',en ? 'Download' : '下載');
         const choice = download.option.or(dialog);
-        if (!(await choice.isVisible())) await download.button.click(clickOptions);
+        const isEditor = Object.hasOwn(templates,id);
+        if (!(await choice.isVisible())) {
+          if (isEditor) await download.button.click(clickOptions);
+          else await download.button.press('Enter',clickOptions);
+        }
         await choice.waitFor({state:'visible', ...clickOptions});
         const hasDialog = await dialog.isVisible();
-        const isEditor = Object.hasOwn(templates,id);
         const nativeLabel = isEditor ? null : download.option.getByText('.csv',{exact:true});
         if (!hasDialog) {
           if (!(await download.option.isEnabled())) throw new Error('CSV 选项不可用');
           // 列表视图的菜单项不可聚焦，定位其内部标签并确认鼠标能命中它。
-          if (nativeLabel) {
-            await nativeLabel.waitFor({state:'visible', ...clickOptions});
-            const deadline = Date.now() + clickOptions.timeout;
-            const isClickable = element => {
-              const bounds = element.getBoundingClientRect();
-              return element.contains(document.elementFromPoint(
-                bounds.left + bounds.width / 2, bounds.top + bounds.height / 2
-              ));
-            };
-            while (!(await nativeLabel.evaluate(isClickable))) {
-              if (Date.now() >= deadline) throw new Error('CSV 标签仍被菜单遮挡');
-            }
-          }
+          if (nativeLabel) await waitForStableLabel(nativeLabel);
         }
         const sheetsDialog = role('dialog',en ? /^Download to Google Sheets$/i : '下載到 Google 試算表');
         const event = p.waitForEvent('download',{timeout:recoverDownload ? 15000 : 50000});
         event.catch(() => {});
         step = '下载 CSV';
         const requestedAt = new Date().toISOString();
-        const attempt = {id,status:'download_pending',requestedAt,language};
+        const attempt = {...part,status:'download_pending',requestedAt,language};
         if (!hasDialog) {
-          pending.set(id,attempt);
+          pending.set(key,attempt);
           // 键盘直接激活已定位的 CSV 选项，避免菜单移动时点到相邻项目。
           if (isEditor) {
             await download.option.press('Enter',clickOptions);
@@ -338,28 +521,28 @@ let googleAdsExport = (() => {
           }
           // 此处只确认文件导出，保留标题和总计，保持「保存为报表」未选中。
           attempt.requestedAt = new Date().toISOString();
-          pending.set(id,attempt);
+          pending.set(key,attempt);
           await dialog.getByRole('button',{name:en ? 'Download' : '下載',exact:true}).click(clickOptions);
         }
         step = '取得本地下载文件';
         const file = await awaitDownload(event,attempt);
-        const result = {...file,id,status:'downloaded',language};
-        pending.delete(id);
-        completed.set(id,result);
+        const result = {...file,...part,status:'downloaded',language};
+        pending.delete(key);
+        completed.set(key,result);
         return result;
       } catch (error) {
-        if (pending.has(id)) {
-          const result = {...pending.get(id),step,reason:String(error.message || error).split('\n')[0]};
-          pending.set(id,result);
+        if (pending.has(key)) {
+          const result = {...pending.get(key),step,reason:String(error.message || error).split('\n')[0]};
+          pending.set(key,result);
           return result;
         }
-        return {id,status:'unavailable',step,reason:String(error.message || error).split('\n')[0]};
+        return {...part,status:'unavailable',step,reason:String(error.message || error).split('\n')[0]};
       }
     }
 
-    async function runBatch(ids = reports, {resume = [], force = false, limit = ids.length, onResult} = {}) {
+    async function runBatch(ids = reports, {resume = [], force = false, limit = Infinity, onResult} = {}) {
       if (running) throw new Error('此标签页已有导出任务');
-      if (!Array.isArray(ids) || !Number.isInteger(limit) || limit < 1 ||
+      if (!Array.isArray(ids) || !(limit === Infinity || Number.isInteger(limit) && limit >= 1) ||
           ids.some(id => !reports.includes(id)) || new Set(ids).size !== ids.length) {
         throw new Error('报表清单或本批上限无效');
       }
@@ -368,39 +551,72 @@ let googleAdsExport = (() => {
       const results = [];
       try {
         await verifyAccount();
-        const reusable = new Map(resume.filter(entry => entry.status === 'downloaded').map(entry => [entry.id, entry]));
-        for (const entry of resume.filter(item => item.status === 'download_pending')) {
-          pending.set(entry.id,entry);
+        const eligible = resume.filter(entry => ids.includes(entry.id) &&
+          (daily ? entry.start >= start && entry.end <= end : !entry.start));
+        const reusable = new Map(eligible.map(entry => [reportKey(entry),entry]));
+        for (const entry of eligible.filter(item => item.status === 'download_pending')) {
+          const key = reportKey(entry);
+          if (!pending.has(key) && !completed.has(key)) pending.set(key,entry);
         }
+        const queue = reports.filter(id => ids.includes(id)).flatMap(id => {
+          if (!daily) return [{id}];
+          // Google Ads 的列表视图最多按天区隔 16 天。报表编辑器使用天维度，优先尝试整段。
+          const windows = Object.hasOwn(templates,id) ? [[start,end]] : dateWindows(start,end,16);
+          return windows
+            .map(([first,last]) => ({id,start:first,end:last,daySegment:first !== last}));
+        });
         let attempts = 0;
-        for (const id of reports.filter(id => ids.includes(id))) {
-          const saved = !force && (reusable.get(id) || completed.get(id));
-          if (!saved && attempts >= limit) break;
-          if (force) completed.delete(id);
+        for (let index = 0; index < queue.length; index += 1) {
+          const part = queue[index];
+          const key = reportKey(part);
+          const prior = reusable.get(key);
+          const cached = completed.get(key);
+          const unsupported = [cached,prior].find(entry => part.daySegment && entry?.status === 'unsupported');
+          const saved = unsupported || (!force && (cached || (prior?.status === 'downloaded' && prior)));
+          if (!saved && attempts >= limit) return {language,granularity,elapsedMs:Date.now() - startedAt,reports:results,more:true};
+          if (force) completed.delete(key);
           if (!saved) attempts += 1;
           const reportStartedAt = Date.now();
-          const result = saved || {...await runOne(id), elapsedMs:Date.now() - reportStartedAt};
+          const result = saved || {...await runPart(part), elapsedMs:Date.now() - reportStartedAt};
           results.push(result);
           if (onResult) await onResult(result);
-          if (result.status === 'download_pending' || /核对日期|账户/.test(result.step || '')) break;
+          if (result.status === 'unsupported' && part.daySegment) {
+            const perDay = dateWindows(part.start,part.end,1)
+              .map(([day]) => ({id:part.id,start:day,end:day,daySegment:false}));
+            queue.splice(index + 1,0,...perDay);
+          }
+          if (result.status === 'download_pending' || /核对日期|账户/.test(result.step || '')) {
+            return {language,granularity,elapsedMs:Date.now() - startedAt,reports:results,more:true};
+          }
         }
-        return {language, elapsedMs:Date.now() - startedAt, reports:results};
+        return {language,granularity,elapsedMs:Date.now() - startedAt,reports:results,more:false};
       } finally {
         running = false;
       }
     }
 
-    function resolvePending(id, recovered) {
-      if (running || !pending.has(id)) throw new Error('无可处理的待确认下载');
-      if (recovered && (recovered.id !== id || recovered.status !== 'downloaded' || !recovered.path)) {
+    async function runOne(id) {
+      if (!daily) return runPart({id});
+      return runBatch([id]);
+    }
+
+    function resolvePending(idOrPart, recovered) {
+      const keys = typeof idOrPart === 'string'
+        ? [...pending].filter(([,entry]) => entry.id === idOrPart).map(([key]) => key)
+        : [reportKey(idOrPart)];
+      const [key] = keys;
+      if (running || keys.length !== 1 || !pending.has(key)) throw new Error('无法唯一定位待确认下载');
+      const part = pending.get(key);
+      if (recovered && (recovered.id !== part.id || recovered.status !== 'downloaded' || !recovered.path ||
+          (part.start && reportKey(recovered) !== key))) {
         throw new Error('恢复记录无效');
       }
-      if (recovered) completed.set(id,recovered);
-      pending.delete(id);
+      if (recovered) completed.set(key,recovered);
+      pending.delete(key);
     }
 
     return Object.freeze({verifyAccount,runOne,runBatch,resolvePending});
   }
 
-  return Object.freeze({create,reports,displayedDates,accountFrom});
+  return Object.freeze({create,reports,displayedDates,accountFrom,reportKey});
 })();
