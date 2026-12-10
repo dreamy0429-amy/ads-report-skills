@@ -1,0 +1,56 @@
+---
+name: google-ads-browser-export
+description: 在 Codex 内用 Playwright 连接用户已授权的 Chrome 标签页，批量下载 Google Ads 指定客户和日期的成效 CSV。自动识别繁体中文或英文，支持断点续跑、仅 CSV 和 Excel 汇总。
+---
+
+# Google Ads 浏览器报表下载
+
+开始前取得并核对目标广告子账户 Customer ID（`123-456-7890` 格式）、起止日期（含首尾）和所需报表。使用用户已经授权的 Chrome 标签页。遇到登录或验证，请在该标签页交给用户本人操作。核对界面显示的客户 ID 后才可继续。按账户原始币种和时区输出，仅查看、筛选和导出。禁止修改广告或账户设置、保存共享报表、访问其他客户或调用 Google Ads API。
+
+## 下载
+
+1. 用 Codex 的 Chrome 浏览器工具定位已授权标签页并读取 Playwright 文档。在浏览器 JavaScript 会话执行 [浏览器脚本](scripts/browser-export.js) 一次。用 `googleAdsExport.create(tab, {customerId, start, end, accountTimezone})` 创建任务，把目标范围和清单直接交给脚本，避免逐页编写浏览器操作。语言根据页面自动识别，保留用户当前设置。时区使用已核实的 IANA 时区，例如 `Asia/Hong_Kong`。上一个完整月可自动套用预设。其他日期在页面尚未应用时，按提示应用后从该项继续。
+2. 对同一任务优先使用已核验的续跑清单。先用下面的 `--checkpoint` 命令检查文件，再把该清单的 `reports` 作为 `resume`。只在明确要求重下时传 `force: true`，并为本轮使用新的续跑清单。全部报表可省略 `ids`，搜索关键词下载前先确认范围内有 Search 活动。
+3. 调用 `await googleAdsRun.runBatch(ids, {resume, onResult: item => nodeRepl.write(item)})`。工具超时时间允许时一次执行全部，较短时用 `limit` 控制每批新增下载数，通常每批 2–4 份。脚本共用标签页、按页面分组串行下载，并在每份结束时记录结果。新增执行的报表记录各自的 `elapsedMs`，`runBatch` 返回本批总耗时。实测整批时，从第一批启动前计到最后一份文件完成，归档和校验另行记录。保留 `runOne(id)` 用于单项排查。
+4. 每批把返回记录写入 JSON，结构为 `{customerId, start, end, accountTimezone, currency, reports}`，再合并到同一续跑清单。币种和时区无法独立核实时留空。账户核验失败必须停止。遇到 `download_pending`，先按下方流程核查磁盘，再继续后续报表。遇到异常时查看当前页面状态再决定是否重试。
+
+已核实 Chrome 下载目录且有 Python 3.11+ 时，加载 [本地文件校验器](scripts/disk-recovery.mjs) 并启用自动恢复：
+
+```js
+const recoverDownload = createDiskRecovery({python: pythonPath, downloads: chromeDownloadDir});
+const googleAdsRun = googleAdsExport.create(tab, {...request, recoverDownload});
+```
+
+导出脚本同时等待浏览器回执和本地校验。清单中的 `source` 标记完成来源（`browser` 或 `disk`）。本地恢复只接受导出发起后落地、名称和日期匹配、通过字段校验的唯一 CSV，Chrome 有未完成下载时继续等待。两路都无法确认时保留 `download_pending`，仍可用下方命令复核。
+
+| 标识 | Google Ads 报表 |
+|---|---|
+| `campaign` | 广告活动成效 |
+| `ad_group` | 广告组成效 |
+| `creative` | 广告成效（广告级） |
+| `keyword` | 搜索关键词，下载前先确认请求范围有 Search 活动 |
+| `audience` | 受众细分表现和「指定目標設定」 |
+| `age` | 年龄表现 |
+| `gender` | 性别表现 |
+| `geo_target` | 广告配置的指定地区 |
+| `device` | 设备成效 |
+| `placement` | 实际展示位置（如适用） |
+
+前五项走报表编辑器的原生预定义报表，其余走列表视图。年龄和性别共用客层页面，设备和展示位置共用「广告显示时间和位置」。按平台原生列下载。额外维度可在当前页面构建临时视图，按实际可用列导出。实际用户所在地、搜索字词、Asset Group 和独立素材级成效没有已验证的脚本路径。
+
+## 整理与交付
+
+用 Python 3.11+ 执行以下命令。每批输入清单可只包含该批新增记录，续跑清单只用于同一账户和日期。再次运行时可把续跑清单同时作为输入与输出以重新验证其文件。已有同范围且已归档的报表也可用对应原始 CSV 路径和下载时间初始化续跑清单。
+
+```text
+python scripts/archive_reports.py batch.json --checkpoint checkpoint.json
+python scripts/archive_reports.py checkpoint.json --checkpoint checkpoint.json --recover placement --downloads "F:/Downloads"
+python scripts/archive_reports.py checkpoint.json output
+python scripts/archive_reports.py checkpoint.json output-csv --csv-only
+```
+
+`--recover` 示例中的报表和目录按实际情况替换。Chrome 已落地唯一匹配文件时，以续跑清单中更新的记录调用 `googleAdsRun.resolvePending(id, recoveredEntry)`。确认没有符合条件的文件时，调用 `googleAdsRun.resolvePending(id)` 后重试一次。仍在下载或有多个候选文件时，先在 Chrome 下载界面核对，避免重复导出。重新创建任务时直接使用更新后的续跑清单即可。
+
+默认输出 `raw/`、`google-ads-performance.xlsx` 和 `download-status.json`。生成 Excel 需要 `openpyxl`。仅 CSV 模式跳过工作簿生成，仍逐份核对日期、报表名、必需字段和归档副本的 SHA-256。繁体和英文原件均逐字节保留。
+
+Excel 保留原生汇总行。仅用平台独立标记的「帳戶」总计对照 Campaign 加总，不将多个拆分维度相加。核对数据状态和源文件后再交付，并说明字段、日期和导出覆盖情况。
