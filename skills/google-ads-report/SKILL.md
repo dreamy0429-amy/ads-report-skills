@@ -1,5 +1,5 @@
 ---
-name: google-ads-browser-export
+name: google-ads-report
 description: 在 Codex 内用 Playwright 连接用户已授权的 Chrome 标签页，批量下载 Google Ads 指定客户和日期的成效 CSV。自动识别繁体中文或英文，支持断点续跑、仅 CSV 和 Excel 汇总。
 ---
 
