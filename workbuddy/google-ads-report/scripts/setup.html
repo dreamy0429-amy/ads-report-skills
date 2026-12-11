@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Google Ads 报表首次配置</title>
+<style>
+  body { margin: 0; background: #f5f7fa; color: #182235; font: 16px/1.55 system-ui, sans-serif; }
+  main { max-width: 34rem; margin: 8vh auto; padding: 2rem; background: white; border: 1px solid #d8dee8; border-radius: 1rem; }
+  h1 { margin: 0 0 .75rem; font-size: 1.55rem; }
+  label { display: block; margin-top: 1rem; font-weight: 600; }
+  input, select { box-sizing: border-box; width: 100%; padding: .65rem; margin-top: .25rem; font: inherit; border: 1px solid #8994a6; border-radius: .35rem; }
+  small { display: block; margin-top: .25rem; color: #46536a; }
+  button { margin-top: 1.3rem; padding: .65rem 1.25rem; border: 0; border-radius: .4rem; background: #174ea6; color: white; font: inherit; font-weight: 600; cursor: pointer; }
+  button:disabled { background: #657082; cursor: default; }
+  [role=status]:not(:empty) { padding: .7rem; background: #edf4ff; border-radius: .35rem; }
+</style>
+<main>
+  <h1>Google Ads 报表首次配置</h1>
+  <p role="status">$message</p>
+  <form action="$action" method="post" autocomplete="off" $form_state>
+    <label for="profile">Chrome 配置</label>
+    <select id="profile" name="profile" required>$options</select>
+    <small>只显示装了 Playwright 扩展的配置。未检测到时，请在日常 Chrome <a href="$extension_store" target="_blank" rel="noopener noreferrer">安装扩展</a>，再让 WorkBuddy 重新打开配置页。</small>
+    <label for="token">Playwright 扩展令牌</label>
+    <input id="token" name="token" type="password" autocomplete="new-password">
+    <small>把 Manage clients 复制出的整行粘贴即可。已配置过同一 Chrome 时可留空。</small>
+    <label for="customer">Google Ads 客户号</label>
+    <input id="customer" name="customer" placeholder="123-456-7890" required>
+    <label for="url">账户概览网址</label>
+    <input id="url" name="url" type="url" placeholder="https://ads.google.com/aw/overview?ocid=…" required>
+    <small>在日常 Chrome <a href="$google_ads" target="_blank" rel="noopener noreferrer">打开 Google Ads</a>，进入该子账户的「概览」，复制地址栏里的完整网址。</small>
+    <button type="submit" $disabled>保存并准备运行</button>
+  </form>
+</main>
+</html>

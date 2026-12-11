@@ -1,0 +1,7 @@
+{
+  "name": "google-ads-report-workbuddy",
+  "private": true,
+  "dependencies": {
+    "playwright-core": "1.66.0-alpha-2026-12-10"
+  }
+}
