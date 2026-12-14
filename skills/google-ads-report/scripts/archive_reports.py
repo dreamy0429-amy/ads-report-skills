@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sys
+import unicodedata
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -52,6 +53,15 @@ ENGLISH_METRICS = {
     "Interaction rate": "互動率", "Impr. (Abs. Top) %": "曝光 (絕對頂端) 百分比",
     "Impr. (Top) %": "曝光 (頂端) 百分比",
 }
+for labels in (
+    ("Conv. value / cost", "Conv. value/cost", "轉換價值/費用", "每次費用的轉換價值"),
+    ("TrueView views", "Views", "Video views", "TrueView 觀看次數", "觀看次數", "影片觀看次數"),
+    ("Avg. CPV", "Average CPV", "平均單次觀看費用", "平均單次觀看出價"),
+):
+    METRICS.extend(labels)
+RATES.update(("TrueView view rate", "View rate", "TrueView 觀看率", "觀看率", "影片觀看率"))
+for percent in (25, 50, 75, 100):
+    RATES.update((f"Video played to {percent}%", f"影片播放至 {percent}%", f"影片播放到 {percent}%"))
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
@@ -60,6 +70,44 @@ DAY_FIELDS = {"day", "date", "日期", "天", "日"}
 
 def report_key(entry):
     return entry["id"], entry.get("start"), entry.get("end"), entry.get("daySegment", False)
+
+
+def field_key(name):
+    return re.sub(r"[\s.]", "", unicodedata.normalize("NFKC", name).casefold())
+
+
+def column_coverage(fields, entry):
+    requested = entry.get("requestedColumns")
+    if not requested:
+        return {}
+    headers = {field_key(name): name for name in fields}
+    exported, missing = {}, []
+    for aliases in requested:
+        actual = next((headers[field_key(name)] for name in aliases if field_key(name) in headers), None)
+        if actual:
+            exported[aliases[0]] = actual
+        else:
+            missing.append(aliases[0])
+    return {"exportedColumns": exported, "missingColumns": missing}
+
+
+def verify_campaign_scope(fields, rows, manifest):
+    name = (manifest.get("campaignFilters") or {}).get("name")
+    if not name:
+        return
+    headers = [field_key(field) for field in fields]
+    campaign_fields = {field_key(field) for field in ("Campaign", "Campaign name", "廣告活動", "廣告活動名稱")}
+    found = [index for index, field in enumerate(headers) if field in campaign_fields]
+    if not found:
+        return
+    value = name["value"].strip().casefold()
+    for row in rows:
+        if any(cell == "Total" or cell.startswith(("總計：", "總計:", "Total:")) for cell in row):
+            continue
+        campaign = row[found[0]].strip().casefold()
+        if (name["match"] == "equals" and campaign != value or
+                name["match"] == "contains" and value not in campaign):
+            raise ValueError("CSV 出现不符合名称筛选条件的广告系列")
 
 
 def dates_between(start, end):
@@ -232,12 +280,13 @@ def archive(source, target):
 
 def scope(manifest):
     result = {key: manifest.get(key, "") for key in ("customerId", "start", "end", "accountTimezone", "currency")}
-    result.update((key, manifest[key]) for key in ("granularity", "reportIds") if key in manifest)
+    result.update((key, manifest[key]) for key in ("granularity", "reportIds", "selection", "campaignFilters") if key in manifest)
     return result
 
 
 def same_request(first, second):
     return (all(first[key] == second[key] for key in ("customerId", "start", "end")) and
+            first.get("selection") == second.get("selection") and
             (first.get("granularity") == "day") == (second.get("granularity") == "day") and
             (not first.get("reportIds") or not second.get("reportIds") or
              set(first["reportIds"]) == set(second["reportIds"])))
@@ -311,7 +360,8 @@ def recover_download(manifest, report_id, directory, start, end, *, wait_for_idl
             modified = datetime.fromtimestamp(info.st_mtime, timezone.utc)
             if modified < since:
                 continue
-            validate_part(candidate, entry, start, end, daily)
+            fields, rows = validate_part(candidate, entry, start, end, daily)
+            verify_campaign_scope(fields, rows, manifest)
             current = candidate.stat()
             if (current.st_size, current.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
                 continue
@@ -321,6 +371,7 @@ def recover_download(manifest, report_id, directory, start, end, *, wait_for_idl
             "id": report_id, "status": "downloaded", "path": str(candidate.resolve()),
             "extractedAt": modified.isoformat(), "language": entry.get("language"),
         }
+        match.update((key, entry[key]) for key in ("selection", "requestedColumns") if key in entry)
         if daily:
             match.update((key, entry[key]) for key in ("start", "end", "daySegment"))
         matches.append(match)
@@ -407,10 +458,12 @@ def build(manifest, start, end, output, csv_only=False):
                 if timestamp.utcoffset() is None:
                     raise ValueError("提取时间缺少时区")
                 path = Path(info["path"])
+                fields, rows = read_report(path, report_id, start, end)
+                verify_campaign_scope(fields, rows, manifest)
                 receipt["sha256"] = archive(path, target)
                 receipt["original"] = path.name
                 receipt["raw"] = target.relative_to(output).as_posix()
-                fields, rows = read_report(target, report_id, start, end)
+                receipt.update(column_coverage(fields, info))
                 crosscheck = {}
                 detail_rows = [row for row in rows if not any(
                     value == "Total" or value.startswith(("總計：", "Total:")) for value in row[:2]
@@ -430,7 +483,7 @@ def build(manifest, start, end, output, csv_only=False):
                     ])
                 for index, key in enumerate(fields):
                     metric = ENGLISH_METRICS.get(key, key)
-                    if csv_only or metric not in {"曝光", "點擊", "費用", "轉換", "轉換次數"}:
+                    if csv_only or manifest.get("campaignFilters") or metric not in {"曝光", "點擊", "費用", "轉換", "轉換次數"}:
                         continue
                     metric = "轉換" if metric == "轉換次數" else metric
                     if report_id == "campaign" and detail_rows:
@@ -502,12 +555,14 @@ def build_daily(manifest, start, end, output, csv_only=False):
                     if datetime.fromisoformat(entry["extractedAt"]).utcoffset() is None:
                         raise ValueError("提取时间缺少时区")
                     fields, detail = validate_part(source,entry,start,end,True)
+                    verify_campaign_scope(fields, detail, manifest)
                     target = raw / f"{report_id}_{first}_{last}.csv"
                     digest = archive(source,target)
                     columns.update(dict.fromkeys(fields))
                     rows.extend(dict(zip(fields,row)) for row in detail)
                     covered.update(days)
                     check.update(status="verified",sha256=digest,raw=target.relative_to(output).as_posix())
+                    check.update(column_coverage(fields, entry))
                 except (OSError, ValueError, KeyError, csv.Error) as error:
                     check.update(status="unavailable",reason=str(error))
             checks.append(check)

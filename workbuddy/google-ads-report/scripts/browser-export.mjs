@@ -114,7 +114,68 @@ let googleAdsExport = (() => {
       .map(date => date.toISOString().slice(0,10));
   }
 
+  const metricAliases = [
+    ['Impr.', 'Impressions', '曝光', '曝光次數', '展示次数'],
+    ['Clicks', '點擊', '點擊次數', '点击次数'],
+    ['CTR', 'Click-through rate', '點閱率', '点阅率', '点击率'],
+    ['Cost', '費用', '费用'],
+    ['Avg. CPC', 'Average CPC', '平均單次點擊出價', '平均單次點擊費用', '平均每次点击费用'],
+    ['Conversions', '轉換', '轉換次數', '转化次数'],
+    ['Cost / conv.', 'Cost per conversion', '單次轉換費用', '每次转化费用'],
+    ['Conv. rate', 'Conversion rate', '轉換率', '转化率'],
+    ['Conv. value', 'Conversion value', '轉換價值', '转化价值'],
+    ['Conv. value / cost', 'Conversion value per cost', 'ROAS', '轉換價值/費用', '每次費用的轉換價值'],
+    ['TrueView views', 'Views', 'Video views', 'TrueView 觀看次數', '觀看次數', '影片觀看次數'],
+    ['TrueView view rate', 'View rate', 'TrueView 觀看率', '觀看率', '影片觀看率'],
+    ['Avg. CPV', 'Average CPV', '平均單次觀看出價', '平均單次觀看費用', '平均每次观看费用'],
+    ...[25, 50, 75, 100].map(percent => [
+      'Video played to ' + percent + '%', 'Video play to ' + percent + '%',
+      '影片播放至 ' + percent + '%', '影片播放到 ' + percent + '%', '视频播放至 ' + percent + '%',
+    ]),
+  ];
+  const fieldKey = value => value.normalize('NFKC').toLowerCase().replace(/[\s.]/g, '');
+  const campaignStates = {
+    enabled: /^(?:Enabled|啟用|已啟用)$/i,
+    paused: /^(?:Paused|暫停|已暫停)$/i,
+    removed: /^(?:Removed|移除|已移除)$/i,
+  };
+
+  function reportOptions(request) {
+    const map = request.metricsByReport ?? {};
+    if (!map || typeof map !== 'object' || Array.isArray(map) ||
+        Object.entries(map).some(([id, names]) => !reports.includes(id) ||
+          !Array.isArray(names) || names.some(name => typeof name !== 'string' || !name.trim()))) {
+      throw new Error('指标清单须按报表标识提供非空列名');
+    }
+    const filters = request.campaignFilters ?? {};
+    if (!filters || typeof filters !== 'object' || Array.isArray(filters) ||
+        Object.keys(filters).some(key => key !== 'states' && key !== 'name')) {
+      throw new Error('广告系列筛选只接受 states 和 name');
+    }
+    const states = filters.states ?? [];
+    if (!Array.isArray(states) || states.some(state => !Object.hasOwn(campaignStates,state))) {
+      throw new Error('广告系列状态须为 enabled、paused 或 removed');
+    }
+    const filterName = filters.name;
+    if (filterName !== undefined && (!['contains','equals'].includes(filterName?.match) ||
+        typeof filterName.value !== 'string' || !filterName.value.trim())) {
+      throw new Error('广告系列名称需提供 contains 或 equals 以及非空名称');
+    }
+    const columns = Object.fromEntries(reports.map(id => {
+      const extra = (map[id] ?? []).map(name => metricAliases.find(aliases =>
+        aliases.some(alias => fieldKey(alias) === fieldKey(name.trim()))) ?? [name.trim()]);
+      const unique = new Map([...metricAliases,...extra].map(aliases => [fieldKey(aliases[0]),aliases]));
+      return [id,[...unique.values()]];
+    }));
+    return {
+      columns, states:[...new Set(states)].sort(),
+      name:filterName && {match:filterName.match,value:filterName.value.trim()},
+    };
+  }
+
   function create(tab, request) {
+    const options = reportOptions(request);
+    const selection = JSON.stringify(options);
     const customerId = request.customerId;
     if (!/^\d{3}-\d{3}-\d{4}$/.test(customerId)) throw new Error('缺少明确的 Customer ID');
     const start = localDate(request.start);
@@ -142,6 +203,9 @@ let googleAdsExport = (() => {
     let language;
     let locale;
     let openedEditor = false;
+    let appliedCampaignReport;
+    let campaignNames;
+    let completeCampaignScope = false;
     let running = false;
 
     async function verifyUrl() {
@@ -354,6 +418,7 @@ let googleAdsExport = (() => {
     }
 
     async function openReport(id) {
+      appliedCampaignReport = undefined;
       const en = language === 'en';
       if (Object.hasOwn(templates,id)) {
         const url = new URL(await tab.url());
@@ -419,6 +484,7 @@ let googleAdsExport = (() => {
       const fromDisk = Promise.resolve().then(async () => {
         const entry = await recoverDownload({
           customerId,start:attempt.start ?? start,end:attempt.end ?? end,
+          campaignFilters:request.campaignFilters,
           granularity:daily ? 'day' : 'range',reports:[attempt],
         },controller.signal);
         if (entry?.status !== 'downloaded' || entry.id !== attempt.id || !entry.path || !entry.extractedAt) {
@@ -437,6 +503,297 @@ let googleAdsExport = (() => {
       }
     }
 
+    const fieldPattern = aliases => new RegExp('^(?:' + aliases.map(name =>
+      name.replace(/[.*+?^{}$()|[\]\\]/g,'\\$&').replace(/\s+/g,'\\s*')).join('|') + ')$','i');
+
+    async function uniqueVisible(locators) {
+      for (const locator of locators) {
+        const candidates = await locator.all();
+        const visible = [];
+        for (const candidate of candidates) {
+          if (await candidate.isVisible()) visible.push(candidate);
+        }
+        if (visible.length === 1) return visible[0];
+        if (visible.length > 1) return null;
+      }
+      return null;
+    }
+
+    const filtersPanel = () => role('grid',/^(?:Filters Applied:?|已套用的篩選(?:器|條件)[:：]?)$/i);
+    const stateField = /^(?:Campaign state|廣告活動狀態)$/i;
+    const nameField = /^(?:Campaign name|廣告活動名稱)$/i;
+
+    async function waitUnique(locators, timeout = 3000) {
+      await locators.reduce((left,right) => left.or(right)).first()
+        .waitFor({state:'visible',timeout}).catch(() => {});
+      return uniqueVisible(locators);
+    }
+
+    async function openFilter(download, field, existing) {
+      const panel = filtersPanel();
+      const label = language === 'en' ? field.source.includes('Campaign state') ? 'Campaign state' : 'Campaign name'
+        : field.source.includes('Campaign state') ? '廣告活動狀態' : '廣告活動名稱';
+      if (existing) {
+        await existing.click(clickOptions);
+      } else {
+        if (!(await panel.first().isVisible())) {
+          const trigger = await uniqueVisible([
+            download.ready.getByRole('button',{name:/^(?:Add filter|Filter|新增篩選(?:器|條件)|篩選)$/i}),
+            role('button',/^(?:Filter(?: Bar .*)?|篩選(?:器|列.*)?)$/i),
+          ]);
+          if (!trigger) throw new Error('当前报表未找到广告系列筛选入口');
+          await trigger.click(clickOptions);
+        }
+        const add = await waitUnique([panel.getByRole('combobox',{
+          name:/^(?:Add(?: filter)?|新增(?:篩選器|篩選條件)?)$/i,
+        })]);
+        if (!add) throw new Error('当前报表未找到添加筛选控件');
+        await add.fill(label,clickOptions);
+        const choice = await waitUnique([role('menuitem',field),role('option',field)]);
+        if (!choice) throw new Error('当前报表未找到筛选字段 ' + label);
+        await choice.click(clickOptions);
+      }
+      const title = new RegExp('^(?:' + label + ')(?:$|\\s|[:：])','i');
+      const dialog = await waitUnique([role('dialog',title)]);
+      if (!dialog) throw new Error('筛选表单未打开：' + label);
+      return dialog;
+    }
+
+    async function setCampaignFilter(download, criteria) {
+      const states = criteria.states;
+      const field = states ? stateField : nameField;
+      const appliedLabel = states ? /^(?:Campaign state|廣告活動狀態)(?:\s|[:：]).+/i
+        : /^(?:Campaign name|廣告活動名稱)(?:\s|[:：]).+/i;
+      const existing = await uniqueVisible([filtersPanel().getByRole('button',{name:appliedLabel})]);
+      const dialog = await openFilter(download,field,existing);
+      const values = criteria.values;
+      const inputName = /^(?:Enter one value per line|Value|每行輸入一個值|值|輸入值)$/i;
+      if (states) {
+        for (const [state,label] of Object.entries(campaignStates)) {
+          const checkbox = await uniqueVisible([dialog.getByRole('checkbox',{name:label})]);
+          if (!checkbox) throw new Error('当前报表缺少状态选项 ' + state);
+          const checked = await checkbox.getAttribute('aria-checked',clickOptions) === 'true' ||
+            await checkbox.evaluate(element => Boolean(element.checked));
+          if (checked !== states.includes(state)) await checkbox.click(clickOptions);
+        }
+      } else {
+        const operator = await uniqueVisible([dialog.getByRole('button',{
+          name:/^(?:Select operator|選取運算子|選擇運算子|選取運算符號|選取運算式|選取運算符)/i,
+        })]);
+        if (!operator) throw new Error('当前报表未找到名称匹配方式');
+        await operator.click(clickOptions);
+        const kind = criteria.match === 'equals' ? /^(?:is|equals|等於|是|完全相符)$/i : /^(?:contains|包含)$/i;
+        const option = await waitUnique([role('option',kind)]);
+        if (!option) throw new Error('当前报表不支持指定的名称匹配方式');
+        await option.click(clickOptions);
+        const input = await uniqueVisible([dialog.getByRole('textbox',{name:inputName})]);
+        if (!input) throw new Error('当前报表未找到广告系列名称输入框');
+        await input.fill(values.join('\n'),clickOptions);
+      }
+      await dialog.getByRole('button',{name:/^(?:Apply|套用)$/i}).click(clickOptions);
+
+      // 大量名称时筛选摘要可能缩写，重新打开表单核对全部值。
+      const applied = await waitUnique([filtersPanel().getByRole('button',{name:appliedLabel})]);
+      if (!applied) throw new Error('页面未显示已套用的广告系列筛选');
+      const saved = await openFilter(download,field,applied);
+      try {
+        if (states) {
+          for (const [state,label] of Object.entries(campaignStates)) {
+            const checkbox = saved.getByRole('checkbox',{name:label});
+            const checked = await checkbox.getAttribute('aria-checked',clickOptions) === 'true' ||
+              await checkbox.evaluate(element => Boolean(element.checked));
+            if (checked !== states.includes(state)) throw new Error('已套用的广告系列状态不匹配');
+          }
+        } else {
+          const actual = await saved.getByRole('textbox',{name:inputName}).evaluate(element => element.value);
+          const operator = await saved.getByRole('button',{
+            name:criteria.match === 'equals' ? /(?:\bis\b|\bequals\b|等於|完全相符|(?:\s|^)是$)$/i : /(?:\bcontains\b|包含)$/i,
+          }).count();
+          if (operator !== 1 || actual.split(/\r?\n/).sort().join('\n') !== [...values].sort().join('\n')) {
+            throw new Error('已套用的名称条件与请求不匹配');
+          }
+        }
+      } finally {
+        await saved.getByRole('button',{name:/^(?:Close|關閉)$/i}).click(clickOptions);
+      }
+    }
+
+    async function includeAllCampaignStates() {
+      const scope = role('banner').getByRole('button',{
+        name:/^(?:All campaigns|所有廣告活動|全部廣告活動)(?:\s|$)/i,
+      });
+      if (!(await scope.isVisible())) throw new Error('无法确认所有广告系列的账户范围');
+      await scope.click(clickOptions);
+      const status = await waitUnique([filtersPanel().getByRole('button',{
+        name:/^(?:Campaign status|廣告活動狀態)\s*[:：]/i,
+      })]);
+      if (!status) {
+        await scope.press('Escape',clickOptions);
+        throw new Error('无法核对广告系列选择器的状态限制');
+      }
+      const allStatus = filtersPanel().getByRole('button',{
+        name:/^(?:Campaign status|廣告活動狀態)\s*[:：]\s*(?:All|全部|所有)$/i,
+      });
+      if (await allStatus.isVisible()) {
+        await scope.press('Escape',clickOptions);
+        return;
+      }
+      await status.click(clickOptions);
+      const all = await waitUnique([role('option',/^(?:All|全部|所有)$/i)]);
+      if (!all) throw new Error('当前账户范围不支持纳入所有广告系列状态');
+      await all.press('Enter',clickOptions);
+      await allStatus.waitFor({state:'visible', ...clickOptions});
+      const apply = role('button',/^(?:Apply view|套用檢視(?:表)?)$/i);
+      await apply.press('Enter',clickOptions);
+      await apply.waitFor({state:'hidden', ...clickOptions});
+      await verifyAccount();
+    }
+
+    async function campaignSelection() {
+      await openReport('campaign');
+      const download = downloadControls('campaign');
+      await download.ready.waitFor({state:'visible', ...clickOptions});
+      await verifyAccount();
+      await ensureDate(start,end);
+      await setCampaignFilter(download,{states:options.states});
+      if (options.name) {
+        await setCampaignFilter(download,{match:options.name.match,values:[options.name.value]});
+      }
+      const name = language === 'en' ? 'Campaign' : '廣告活動';
+      const grid = p.getByRole('grid').filter({has:role('columnheader',name)});
+      const names = new Set();
+      const next = role('button',/^(?:Go to the next page|前往下一頁|下一頁)$/i);
+      const counter = p.getByText(/^\s*[\d,]+\s*[-–]\s*[\d,]+\s*(?:of|共|\/)\s*[\d,]+\s*$/i);
+      const pageSize = await uniqueVisible([role('button',/^(?:Show rows:|顯示列數[:：])/i)]);
+      if (pageSize && !(await pageSize.getAttribute('aria-label',clickOptions) || '').includes('10 ')) {
+        await pageSize.press('Enter',clickOptions);
+        const ten = await waitUnique([role('option','10'),role('menuitemradio','10')],1000);
+        if (ten) await ten.press('Enter',clickOptions);
+        else await pageSize.press('Escape',clickOptions);
+      }
+      const pageRange = async () => {
+        if (!(await counter.isVisible())) throw new Error('未能核对广告系列清单的分页数量');
+        return (await counter.innerText(clickOptions)).replace(/,/g,'').match(/\d+/g).map(Number);
+      };
+      if (await p.getByText(/^(?:No (?:results|data)(?: to display)?|沒有(?:結果|資料))$/i).first().isVisible()) return [];
+      let previousEnd = 0;
+      let total;
+      while (true) {
+        const [first,last,count] = await pageRange();
+        if (count === 0) return [];
+        if (total !== undefined && count !== total || first !== previousEnd + 1 || last < first || last > count) {
+          throw new Error('广告系列清单分页发生变化');
+        }
+        total = count;
+        const rows = await grid.evaluate((element,names) => {
+          const headers = Array.from(element.querySelectorAll('[role=columnheader],th'));
+          const index = headers.findIndex(header =>
+            (header.getAttribute('aria-label') || header.innerText.split('\n')[0]).trim() === names);
+          if (index < 0) return null;
+          return Array.from(element.querySelectorAll('[role=row],tr'))
+            .map(row => row.querySelectorAll('[role=gridcell],td')[index]?.textContent.trim())
+            .filter(value => value && !/^(?:Total|總計)(?:$|[:：])/.test(value));
+        },name);
+        if (!rows || rows.length !== last-first+1) throw new Error('当前只显示部分广告系列，无法安全生成状态筛选');
+        rows.forEach(value => names.add(value));
+        if (last === total) break;
+        previousEnd = last;
+        await next.click(clickOptions);
+        const nextStart = String(last+1).split('').join(',?');
+        await p.getByText(new RegExp('^\\s*' + nextStart + '\\s*[-–]\\s*[^\\n]+$')).first()
+          .waitFor({state:'visible',timeout:3000});
+      }
+      if (names.size !== total) throw new Error('广告系列名称不唯一，无法将状态条件转换为名称条件');
+      return [...names];
+    }
+
+    async function applyCampaignFilters(id, download) {
+      if (!options.states.length && !options.name) return;
+      if (appliedCampaignReport === id) return;
+      if (Object.hasOwn(templates,id)) {
+        if (options.states.length) await setCampaignFilter(download,{states:options.states});
+        if (options.name) await setCampaignFilter(download,{match:options.name.match,values:[options.name.value]});
+      } else if (options.states.length) {
+        if (!campaignNames?.length) throw new Error('没有符合条件的广告系列');
+        await setCampaignFilter(download,{match:'equals',values:campaignNames});
+      } else {
+        await setCampaignFilter(download,{match:options.name.match,values:[options.name.value]});
+      }
+      appliedCampaignReport = id;
+    }
+
+    async function selectMetrics(id, download) {
+      const requested = options.columns[id];
+      const editor = Object.hasOwn(templates,id);
+      const manage = /^(?:Columns|欄|欄位)$/i;
+      let open;
+      try {
+        const absent = [];
+        for (const aliases of requested) {
+          if (!(await role('columnheader',fieldPattern(aliases)).first().isVisible())) absent.push(aliases);
+        }
+        if (!absent.length) return {requestedColumns:requested};
+        if (!editor) {
+          open = await uniqueVisible([download.ready.getByRole('button',{name:manage})]);
+          if (!open) return {requestedColumns:requested};
+          await open.click(clickOptions);
+          const modify = await uniqueVisible([role('menuitem',/^(?:Modify columns|修改欄位?)$/i)]);
+          if (modify) await modify.click(clickOptions);
+          await role('heading',/^(?:Modify columns|修改欄位?)/i).waitFor({state:'visible',timeout:3000});
+        }
+        for (const aliases of absent) {
+          const label = fieldPattern(aliases);
+          // 英文站点搜索原始英文简称，繁中站点优先尝试对应的繁中列名。
+          const localized = aliases.filter(name => /[\u3400-\u9fff]/.test(name) === (language !== 'en'));
+          const queries = [...new Set([...localized,...aliases])];
+          if (editor) {
+            const search = role('textbox',/^(?:Search metrics and dimensions|搜尋指標和維度)$/i);
+            for (const name of queries) {
+              await search.fill(name,clickOptions);
+              const result = await waitUnique([
+                p.locator('chip-deck').getByRole('button',{name:label}),
+                p.getByRole('button').filter({has:p.getByText(label,{exact:true})}),
+              ],450);
+              if (!result || !(await result.isEnabled())) continue;
+              await result.click(clickOptions);
+              const column = await uniqueVisible([role('option',/^(?:Column|Columns|欄|欄位)$/i)]);
+              if (column && await column.isEnabled()) await column.click(clickOptions);
+              else if (column) await result.press('Escape',clickOptions);
+              break;
+            }
+          } else {
+            const search = role('combobox',/^(?:Search|搜尋)$/i);
+            if (!(await search.isVisible())) {
+              const trigger = await uniqueVisible([role('button',/^(?:Search your columns|搜尋您的欄位|搜尋欄位)$/i)]);
+              if (trigger) await trigger.click(clickOptions);
+            }
+            if (!(await search.isVisible())) continue;
+            for (const name of queries) {
+              await search.fill(name,clickOptions);
+              const option = await waitUnique([role('option',label)],450);
+              if (!option) continue;
+              await option.click(clickOptions);
+              break;
+            }
+          }
+        }
+        if (editor) {
+          await role('textbox',/^(?:Search metrics and dimensions|搜尋指標和維度)$/i).fill('',clickOptions);
+        } else {
+          // 只应用当前表格的列，保留「保存列组合」的默认未选中状态。
+          await role('button',/^(?:Apply|套用)$/i).click(clickOptions);
+        }
+      } catch (error) {
+        if (open) {
+          const close = await uniqueVisible([role('button',/^(?:Cancel|取消)$/i)]).catch(() => null);
+          if (close) await close.click(clickOptions).catch(() => {});
+          else await open.press('Escape',clickOptions).catch(() => {});
+        }
+        console.log('选列未完成，将以实际 CSV 表头为准：' + String(error.message || error).split('\n')[0]);
+      }
+      return {requestedColumns:requested};
+    }
+
     async function runPart(part) {
       const {id} = part;
       const key = reportKey(part);
@@ -449,6 +806,14 @@ let googleAdsExport = (() => {
         if (pending.has(key)) return pending.get(key);
         if (!tabAccountContext) await verifyAccount();
         else await verifyUrl();
+        step = '核对广告系列状态范围';
+        if (options.states.length && !completeCampaignScope) {
+          await includeAllCampaignStates();
+          completeCampaignScope = true;
+        }
+        if (options.states.length && !Object.hasOwn(templates,id) && campaignNames === undefined) {
+          campaignNames = await campaignSelection();
+        }
         step = '打开报表';
         const download = downloadControls(id);
         const onEditorView = new URL(await tab.url()).pathname === '/aw/reporteditor/view';
@@ -457,6 +822,10 @@ let googleAdsExport = (() => {
         }
         await download.ready.waitFor({state:'visible',timeout:8000});
         await verifyAccount();
+        if (options.states.includes('removed') && !Object.hasOwn(templates,id) && appliedCampaignReport !== id) {
+          step = '核对列表的广告系列状态范围';
+          await includeAllCampaignStates();
+        }
         const en = language === 'en';
         const intros = role('dialog', en ? /^Report generator(?: updates)?$/i : /^報表產生器/);
         for (const intro of await intros.all()) {
@@ -476,7 +845,7 @@ let googleAdsExport = (() => {
               await segment.getAttribute('aria-expanded',clickOptions) === 'true') {
             await segment.press('Enter',clickOptions);
           }
-          const result = {...part,status:'unsupported',step,reason:'当前报表无法应用天维度，改为逐日导出'};
+          const result = {...part,selection,status:'unsupported',step,reason:'当前报表无法应用天维度，改为逐日导出'};
           completed.set(key,result);
           return result;
         }
@@ -484,6 +853,10 @@ let googleAdsExport = (() => {
           step = '设置和核对日期';
           await ensureDate(first,last);
         }
+        step = '应用广告系列筛选';
+        await applyCampaignFilters(id,download);
+        step = '配置导出指标';
+        const exportDetails = {selection,...await selectMetrics(id,download)};
         step = '打开 CSV 下载菜单';
         const dialog = role('dialog',en ? 'Download' : '下載');
         const choice = download.option.or(dialog);
@@ -505,7 +878,7 @@ let googleAdsExport = (() => {
         event?.catch(() => {});
         step = '下载 CSV';
         const requestedAt = new Date().toISOString();
-        const attempt = {...part,status:'download_pending',requestedAt,language};
+        const attempt = {...part,...exportDetails,status:'download_pending',requestedAt,language};
         if (!hasDialog) {
           pending.set(key,attempt);
           // 键盘直接激活已定位的 CSV 选项，避免菜单移动时点到相邻项目。
@@ -533,7 +906,7 @@ let googleAdsExport = (() => {
         }
         step = '取得本地下载文件';
         const file = await awaitDownload(event,attempt);
-        const result = {...file,...part,status:'downloaded',language};
+        const result = {...file,...part,...exportDetails,status:'downloaded',language};
         pending.delete(key);
         completed.set(key,result);
         return result;
@@ -543,7 +916,7 @@ let googleAdsExport = (() => {
           pending.set(key,result);
           return result;
         }
-        return {...part,status:'unavailable',step,reason:String(error.message || error).split('\n')[0]};
+        return {...part,selection,status:'unavailable',step,reason:String(error.message || error).split('\n')[0]};
       }
     }
 
@@ -558,7 +931,7 @@ let googleAdsExport = (() => {
       const results = [];
       try {
         await verifyAccount();
-        const eligible = resume.filter(entry => ids.includes(entry.id) &&
+        const eligible = resume.filter(entry => entry.selection === selection && ids.includes(entry.id) &&
           (daily ? entry.start >= start && entry.end <= end : !entry.start));
         const reusable = new Map(eligible.map(entry => [reportKey(entry),entry]));
         for (const entry of eligible.filter(item => item.status === 'download_pending')) {
@@ -622,7 +995,7 @@ let googleAdsExport = (() => {
       pending.delete(key);
     }
 
-    return Object.freeze({verifyAccount,runOne,runBatch,resolvePending});
+    return Object.freeze({verifyAccount,runOne,runBatch,resolvePending,selection});
   }
 
   async function runParallel(workers, ids = reports, {onResult, ...options} = {}) {
@@ -663,7 +1036,7 @@ let googleAdsExport = (() => {
     };
   }
 
-  return Object.freeze({create,runParallel,reports,displayedDates,accountFrom,reportKey});
+  return Object.freeze({create,runParallel,reports,displayedDates,accountFrom,reportKey,reportOptions});
 })();
 
 export default googleAdsExport;

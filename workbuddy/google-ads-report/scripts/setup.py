@@ -320,6 +320,9 @@ if __name__ == "__main__":
             sys.exit(show_window())
         elif sys.argv[1:] == ["--setup"]:
             sys.exit(show_window(guided=True))
+        elif len(sys.argv) >= 2 and sys.argv[1] == "--metrics":
+            sys.exit(subprocess.call([sys.executable, "-X", "utf8", SKILL / "scripts/metric_defaults.py",
+                                      "workbuddy", *sys.argv[2:]]))
         elif len(sys.argv) in (2, 3) and sys.argv[1] in ("--check", "--login"):
             customer = sys.argv[2] if len(sys.argv) == 3 else None
             if customer and not re.fullmatch(r"\d{3}-\d{3}-\d{4}", customer):
@@ -330,7 +333,7 @@ if __name__ == "__main__":
         elif len(sys.argv) == 4 and sys.argv[1] == "--run":
             sys.exit(run_report(sys.argv[2], sys.argv[3]))
         else:
-            raise ValueError("用法：setup.cmd --setup | --check [客户号] | --login [客户号] | --run request.json 工作区")
+            raise ValueError("用法：setup.cmd --setup | --check [客户号] | --login [客户号] | --metrics [--add 报表 列名 ...] | --run request.json 工作区")
     except (OSError, TypeError, ValueError, RuntimeError) as error:
         print(error, file=sys.stderr)
         if len(sys.argv) == 1:

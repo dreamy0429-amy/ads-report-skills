@@ -23,6 +23,24 @@ description: 在 WorkBuddy 中配置 Google Ads 报表下载，通过 Playwright
 
 Chrome 会话过期时运行 `--login`，在配置的 Chrome 资料中打开该账户的 Google Ads 网页。等待用户确认登录及必要的浏览器授权后，重新执行原下载。若客户端无法打开本机窗口，提供脚本输出的配置页地址或对应的官方网页链接，让用户在本机 Chrome 打开。配置保存后再次运行 `--check`，原下载所需信息齐全时继续执行。
 
+## 配置指标和广告系列筛选
+
+- 十种报表均尝试选入预设指标，包括基础成效、转化价值与实际 ROAS（`Conv. value / cost`）、TrueView 观看次数和观看率、平均 CPV，以及四个播放进度。广告系列报表保留 `Campaign type`。Google Ads 提供的列会随报表和拆分方式变化。
+- 「这次加列」只写进本次请求的 `metricsByReport`，键为报表标识，值为原生列名数组。遇到预设以外的指标，用当前 Google Ads 页面对应的英文或繁中列名。只有用户明确说以后默认加列时，调用 `"<技能目录>\setup.cmd" --metrics --add campaign "Impr. (Top) %"`。保存只影响当前 Windows 用户，下载时自动读取。
+- 仅在用户指定时设置 `campaignFilters`。状态用 `enabled`、`paused`、`removed`，可多选。名称默认用 `contains`，用户说精确匹配时用 `equals`。两个条件同时提供时须同时生效。报表未识别筛选控件或无法核实时，说明受影响的报表，不交付未筛选的替代文件。
+- 列表页按广告系列状态导出时，脚本先核验广告系列清单，再套用匹配名称。页码、筛选条件或名称唯一性无法核实时停止该报表。
+- 交付时读取状态文件里的 `exportedColumns` 和 `missingColumns`，按天还要核对每个切片。说明实际新增列和缺项，保留原始空值。
+
+```json
+{
+  "metricsByReport": {"campaign": ["Conv. value", "Impr. (Top) %"]},
+  "campaignFilters": {
+    "states": ["enabled", "paused"],
+    "name": {"match": "contains", "value": "Brand"}
+  }
+}
+```
+
 ## 执行命令
 
 在工作区写 UTF-8 的 `request.json`，按下面结构传入实际值，再调用本地脚本。给浏览器操作和批量导出留足终端超时，并等待进程结束。需要跟踪进度时读取该进程的输出。

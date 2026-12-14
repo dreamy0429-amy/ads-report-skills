@@ -13,6 +13,24 @@ description: 在 Codex 内用 Playwright 连接用户已授权的 Chrome 标签�
 - 「按天拆分」「逐日明细」使用 `granularity: 'day'`。报表编辑器优先一次添加「天」维度并导出，列表视图按最多 16 天一段应用「时间 → 天」。某段界面没有可用的天维度时，仅将该段逐日导出。直接请求单日（例如昨天）时不加天维度，归档时从单日范围统一写入 `Day`。
 - 日期和数据粒度应分别确定。「11 月按天」选择 11 月整月的起止日期并传 `day`。「只下载昨天」按广告账户时区确定同一开始、结束日期。用户只给日期范围且未要求拆分时按区间汇总。
 
+## 配置指标和广告系列筛选
+
+- 十种报表均尝试选入预设指标，包括基础成效、转化价值与实际 ROAS（`Conv. value / cost`）、TrueView 观看次数和观看率、平均 CPV，以及四个播放进度。广告系列报表保留 `Campaign type`。Google Ads 提供的列会随报表和拆分方式变化。
+- 「这次加列」只写进本次请求的 `metricsByReport`，键为报表标识，值为原生列名数组。同一任务的每批清单必须保留 `selection: googleAdsRun.selection` 和本次 `campaignFilters`。指标或筛选改变时，使用新的续跑清单。遇到预设以外的指标，用当前 Google Ads 页面对应的英文或繁中列名。只有用户明确说以后默认加列时，执行 `python scripts/metric_defaults.py codex --add campaign "Impr. (Top) %"`。每次下载前执行 `python scripts/metric_defaults.py codex`，按报表合并返回的默认清单和本次新增项，将结果传入 `googleAdsExport.create`。保存只影响当前客户端的本机用户。
+- 仅在用户指定时设置 `campaignFilters`。状态用 `enabled`、`paused`、`removed`，可多选。名称默认用 `contains`，用户说精确匹配时用 `equals`。两个条件同时提供时须同时生效。报表未识别筛选控件或无法核实时，说明受影响的报表，不交付未筛选的替代文件。
+- 使用独立任务标签页处理筛选，保留用户正在编辑的报表。列表页按广告系列状态导出时，脚本先核验广告系列清单，再套用匹配名称。页码、筛选条件或名称唯一性无法核实时停止该报表。
+- 交付时读取状态文件里的 `exportedColumns` 和 `missingColumns`，按天还要核对每个切片。说明实际新增列和缺项，保留原始空值。
+
+```json
+{
+  "metricsByReport": {"campaign": ["Conv. value", "Impr. (Top) %"]},
+  "campaignFilters": {
+    "states": ["enabled", "paused"],
+    "name": {"match": "contains", "value": "Brand"}
+  }
+}
+```
+
 ## 下载
 
 1. 用 Codex 的 Chrome 浏览器工具定位已授权标签页并读取 Playwright 文档。在浏览器 JavaScript 会话执行 [浏览器脚本](scripts/browser-export.js) 一次。用 `googleAdsExport.create(tab, {customerId, start, end, accountTimezone, granularity})` 创建任务，把目标范围和清单直接交给脚本，避免逐页编写浏览器操作。语言根据页面自动识别，保留用户当前设置。时区使用已核实的 IANA 时区，例如 `Asia/Hong_Kong`。上一个完整月和昨天优先用预设，其余范围通过起止输入框设置。导出前始终复核页面日期。日期控件自动设置失败时，按提示在当前页应用准确日期后继续。

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
@@ -9,6 +9,7 @@ import exporter from './browser-export.mjs';
 import { createDiskRecovery } from './disk-recovery.mjs';
 
 const archiveScript = fileURLToPath(new URL('./archive_reports.py', import.meta.url));
+const metricsScript = fileURLToPath(new URL('./metric_defaults.py', import.meta.url));
 const readJson = path => JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
 
 const localAppData = process.env.LOCALAPPDATA || homedir();
@@ -65,6 +66,7 @@ export function browserTab(page) {
       evaluate: page.evaluate.bind(page),
       locator: page.locator.bind(page),
       getByRole: page.getByRole.bind(page),
+      getByText: page.getByText.bind(page),
       domSnapshot: () => page.locator('body').ariaSnapshot({ timeout: 4000 }),
     },
   };
@@ -110,6 +112,14 @@ async function main() {
     ? 'import sys; assert sys.version_info >= (3, 11)'
     : 'import sys; assert sys.version_info >= (3, 11); import openpyxl'], { windowsHide: true });
   if (pythonCheck.status !== 0) throw new Error('请重新打开 setup.cmd 检查 Python 和 Excel 依赖。');
+  const preferences = spawnSync(python, ['-X', 'utf8', metricsScript, 'workbuddy'], {
+    encoding: 'utf8', windowsHide: true,
+  });
+  if (preferences.status !== 0) throw new Error('无法读取本机 Google Ads 默认指标清单。');
+  const saved = JSON.parse(preferences.stdout);
+  request.metricsByReport = Object.fromEntries(exporter.reports.map(id => [
+    id, [...(saved[id] ?? []), ...(request.metricsByReport?.[id] ?? [])],
+  ]));
   let chromium;
   try {
     ({ chromium } = settings.runtime
@@ -124,12 +134,16 @@ async function main() {
     throw new Error('请在 chrome://settings/downloads 查看下载位置，并传入 downloads 的绝对路径。');
   }
   const recoverDownload = createDiskRecovery({ python, downloads: chromeDownloads });
-  const key = [customerId, start, end, granularity, ...[...reportIds].sort()].join('_');
+  // 筛选或指标改变时，不能复用之前导出的 CSV。
+  const selection = JSON.stringify(exporter.reportOptions(request));
+  const selectionKey = createHash('sha256').update(selection).digest('hex').slice(0,24);
+  const key = [customerId, start, end, granularity, ...[...reportIds].sort(), selectionKey].join('_');
   const task = resolve(workspaceArg, 'google-ads-exports', key);
   const downloads = join(task, 'downloads');
   const manifestPath = join(task, 'checkpoint.json');
   mkdirSync(downloads, { recursive: true });
-  const manifest = { customerId, start, end, granularity, reportIds, accountTimezone, currency };
+  const manifest = { customerId, start, end, granularity, reportIds, accountTimezone, currency,
+    selection, campaignFilters: request.campaignFilters };
   const store = item => checkpoint(python, ['-', '--checkpoint', manifestPath], {
     ...manifest, reports: [item],
   });
